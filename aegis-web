@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""aegis-web - tiny READ-ONLY web dashboard  (Python stdlib only).
+
+Binds to this machine's Tailscale IPv4 (from `tailscale ip -4`) unless --host /
+AEGIS_WEB_HOST says otherwise. Refuses to bind to all interfaces.
+
+  GET /            HTML dashboard (auto-refresh)
+  GET /api/status  same data as `aegis-status --json`
+  GET /healthz     "ok"
+Anything else: 404. Only GET/HEAD are accepted. There are no actions.
+"""
+import argparse
+import html
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import aegis_collector as C  # noqa: E402
+
+CACHE_TTL = float(os.environ.get("AEGIS_WEB_CACHE", "5"))
+REFRESH = int(os.environ.get("AEGIS_WEB_REFRESH", "10"))
+_lock = threading.Lock()
+_snap = {"t": 0.0, "data": None}
+
+
+def snapshot():
+    """Collect at most once per CACHE_TTL seconds, even under concurrent requests."""
+    with _lock:
+        if _snap["data"] is None or time.monotonic() - _snap["t"] >= CACHE_TTL:
+            try:
+                _snap["data"] = C.collect()
+            except Exception as e:  # never crash the server on a probe bug
+                _snap["data"] = {"schema": C.SCHEMA, "host": "?", "overall": "bad", "problems": [],
+                                 "generated_human": time.strftime("%c"), "elapsed_s": 0,
+                                 "sections": [C.section("err", "Collector error",
+                                              [C.row("collector", "bad", "error", type(e).__name__)])]}
+            _snap["t"] = time.monotonic()
+        return _snap["data"]
+
+
+CSS = """
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--dim:#8b949e;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
+h1{font-size:18px;margin:0;letter-spacing:.04em}.meta{color:var(--dim);font-size:12px}
+.pill{padding:2px 10px;border-radius:999px;font-weight:600;font-size:12px}
+.pill.ok{background:#12361f;color:var(--ok)}.pill.warn{background:#3a2c0a;color:var(--warn)}.pill.bad{background:#3d1517;color:var(--bad)}
+.problems{margin:12px 16px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.problems b{margin-right:6px}.problems span{display:inline-block;margin:2px 8px 2px 0}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;padding:12px 16px 24px}
+.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:8px;padding:10px 12px;min-width:0}
+.card.warn{border-left-color:var(--warn)}.card.bad{border-left-color:var(--bad)}
+.card h2{font-size:14px;margin:0 0 6px;display:flex;justify-content:space-between}
+table{width:100%;border-collapse:collapse}td{padding:3px 4px;vertical-align:top;border-top:1px solid #21262d}
+td.n{white-space:nowrap;color:var(--fg)}td.s{white-space:nowrap;font-weight:600}td.d{color:var(--dim);word-break:break-word;font-size:12.5px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.info{color:var(--fg)}.off{color:var(--dim)}
+pre{white-space:pre-wrap;word-break:break-word;color:var(--dim);font-size:12px;margin:6px 0 0}
+.cores{display:flex;gap:2px;align-items:flex-end;height:34px;margin:6px 0 2px}
+.cores div{flex:1;background:var(--ok);min-height:2px;border-radius:1px}
+.cores div.hot{background:var(--warn)}
+footer{color:var(--dim);font-size:12px;padding:0 16px 20px}
+@media (max-width:420px){main{grid-template-columns:1fr;padding:8px}td.d{font-size:12px}}
+"""
+
+
+def e(x):
+    return html.escape(str(x), quote=True)
+
+
+def render_html(snap):
+    words = {"ok": "ALL OK", "warn": "WARNINGS", "bad": "PROBLEMS"}
+    o = snap.get("overall", "bad")
+    parts = ['<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
+             '<meta name="viewport" content="width=device-width,initial-scale=1">',
+             '<meta http-equiv="refresh" content="%d">' % REFRESH,
+             '<meta name="color-scheme" content="dark">',
+             '<title>%s %s</title><style>%s</style></head><body>' % (
+                 {"ok": "✓", "warn": "!", "bad": "✗"}.get(o, ""), e(snap.get("title") or snap.get("host")), CSS),
+             '<header><h1>%s</h1><span class="pill %s">%s</span>' % (e(snap.get("title") or snap.get("host")), e(o), words.get(o, o)),
+             '<span class="meta">%s · collected in %ss · auto-refresh %ds · read-only</span></header>' % (
+                 e(snap.get("generated_human", "")), e(snap.get("elapsed_s", "")), REFRESH)]
+    probs = snap.get("problems") or []
+    if probs:
+        parts.append('<div class="problems"><b>Needs attention:</b>')
+        for p in probs[:30]:
+            parts.append('<span class="%s">● %s: %s %s</span>' % (e(p["status"]), e(p["section"]), e(p["name"]), e(p["state"])))
+        parts.append('</div>')
+    parts.append('<main>')
+    for s in snap.get("sections", []):
+        st = s.get("status", "ok")
+        parts.append('<section class="card %s"><h2><span>%s</span><span class="%s">●</span></h2>' % (e(st), e(s["title"]), e(st)))
+        if s["id"] == "system" and s.get("data", {}).get("cores"):
+            parts.append('<div class="cores" title="per-core CPU">')
+            for v in s["data"]["cores"]:
+                parts.append('<div class="%s" style="height:%d%%"></div>' % ("hot" if v >= 90 else "", max(4, min(100, int(v)))))
+            parts.append('</div>')
+        parts.append('<table>')
+        for r in s.get("rows", []):
+            parts.append('<tr><td class="n">%s</td><td class="s %s">%s</td><td class="d">%s</td></tr>' % (
+                e(r["name"].strip()), e(r["status"]), e(r["state"]), e(r["detail"])))
+        parts.append('</table>')
+        if s.get("lines"):
+            parts.append('<pre>%s</pre>' % e("\n".join(s["lines"])))
+        parts.append('</section>')
+    parts.append('</main><footer>aegis-web · read-only · <a class="off" href="/api/status">JSON</a></footer></body></html>')
+    return "".join(parts)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "aegis-web"
+    sys_version = ""
+
+    def _send(self, code, body, ctype):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._send(200, render_html(snapshot()), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            self._send(200, json.dumps(snapshot(), ensure_ascii=False), "application/json; charset=utf-8")
+        elif path == "/healthz":
+            self._send(200, "ok\n", "text/plain; charset=utf-8")
+        else:
+            self._send(404, "not found\n", "text/plain; charset=utf-8")
+
+    do_HEAD = do_GET
+
+    def _nope(self):
+        self.send_response(405)
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _nope
+
+    def log_message(self, fmt, *args):  # quiet: only errors go to the journal
+        pass
+
+
+def tailnet_ip(wait=60):
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=5).stdout.split()
+            if out:
+                return out[0]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="read-only status web dashboard")
+    ap.add_argument("--host", default=os.environ.get("AEGIS_WEB_HOST", ""),
+                    help="IP to bind (default: this node's Tailscale IPv4)")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("AEGIS_WEB_PORT", "8787")))
+    a = ap.parse_args()
+    host = a.host.strip() or tailnet_ip()
+    if not host:
+        print("aegis-web: no Tailscale IPv4 yet (is tailscaled up?); exiting so systemd retries", file=sys.stderr)
+        return 1
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        print("aegis-web: --host must be an IP address, got %r" % host, file=sys.stderr)
+        return 2
+    if ip.is_unspecified:
+        print("aegis-web: refusing to bind to all interfaces (%s)" % host, file=sys.stderr)
+        return 2
+    ThreadingHTTPServer.address_family = __import__("socket").AF_INET6 if ip.version == 6 else __import__("socket").AF_INET
+    ThreadingHTTPServer.daemon_threads = True
+    srv = ThreadingHTTPServer((host, a.port), Handler)
+    print("aegis-web: serving read-only dashboard on http://%s:%d/" % (host if ip.version == 4 else "[%s]" % host, a.port), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

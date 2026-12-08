@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""aegis-status - terminal system dashboard (read-only).
+
+  aegis-status            one run (waits up to 2 min for bitcoind RPC)
+  aegis-status --watch 5  refresh every 5 s (Ctrl-C to quit); bitcoind wait only once
+  aegis-status --json     print the collector snapshot as JSON
+  aegis-status --no-wait  skip the bitcoind wait
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import textwrap
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import aegis_collector as C  # noqa: E402
+
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+def esc(code): return ("\033[%sm" % code) if COLOR else ""
+G, R, Y, B, D, N = esc("32"), esc("31"), esc("33"), esc("1"), esc("2"), esc("0")
+COL = {"ok": G, "warn": Y, "bad": R, "info": "", "off": D}
+LINE = "─" * 60
+SPARK = "▁▂▃▄▅▆▇█"
+WIDTH = max(80, min(140, shutil.get_terminal_size((100, 50)).columns))
+
+
+def wrap(prefix, text):
+    lines = textwrap.wrap(text, WIDTH - 24, break_on_hyphens=False, break_long_words=False)
+    return [prefix + lines[0]] + ["      " + ln for ln in lines[1:]] if lines else []
+
+
+def spark(vals):
+    return "".join(SPARK[min(7, int(v / 12.5))] for v in vals)
+
+
+def render(snap):
+    out = []
+    hdr = "  %s — %s" % (snap.get("title") or snap["host"].upper(), snap["generated_human"])
+    out.append(B + hdr + N)
+    sysd = next((s for s in snap["sections"] if s["id"] == "system"), {"data": {}})["data"]
+    if sysd:
+        out.append("  overall %s%s%s   cpu %s%%   load %s   mem %s%%   collected in %ss" % (
+            COL.get(snap["overall"], ""), {"ok": "OK", "warn": "WARN", "bad": "PROBLEMS"}.get(snap["overall"], "?"), N,
+            int(sysd.get("cpu_total", 0)), " ".join("%.2f" % x for x in sysd.get("load", [])),
+            int(sysd.get("mem_pct", 0)), snap["elapsed_s"]))
+    out.append(LINE)
+    for s in snap["sections"]:
+        out.append("%s %s%s  %s" % (B, s["title"], N,
+                                     (COL.get(s["status"], "") + "●" + N) if s["status"] != "ok" else G + "●" + N))
+        extra_ok = [r["name"] for r in s["rows"] if r.get("group") == "extra" and r["status"] in ("ok", "off")]
+        for r in s["rows"]:
+            if r.get("group") == "extra" and r["status"] in ("ok", "off"):
+                continue  # healthy/stopped-cleanly extras are summarised below
+            c = COL.get(r["status"], "")
+            det = r["detail"]
+            room = WIDTH - 26 - len(r["state"])
+            if len(det) > room > 10:
+                det = det[: room - 1] + "…"
+            out.append("  %-22s %s%s%s%s" % (r["name"], c, r["state"], N, ("  " + det) if det else ""))
+        if extra_ok:
+            up = [r["name"] for r in s["rows"] if r.get("group") == "extra" and r["status"] == "ok"]
+            off = [r["name"] for r in s["rows"] if r.get("group") == "extra" and r["status"] == "off"]
+            if up:
+                out.extend(wrap("  %s+%d more up%s: " % (G, len(up), N), ", ".join(up)))
+            if off:
+                out.extend(wrap("  %s%d stopped cleanly%s: " % (D, len(off), N), ", ".join(off)))
+        if s["id"] == "system" and s["data"].get("cores"):
+            out.append("    cores  %s" % spark(s["data"]["cores"]))
+        for ln in s["lines"]:
+            out.append("    " + D + (ln if len(ln) <= WIDTH - 4 else ln[: WIDTH - 5] + "…") + N)
+        out.append(LINE)
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="terminal status dashboard (read-only)")
+    ap.add_argument("--watch", nargs="?", const=5, type=float, metavar="SEC", help="refresh every SEC seconds (default 5)")
+    ap.add_argument("--json", action="store_true", help="print collector JSON and exit")
+    ap.add_argument("--no-wait", action="store_true", help="don't wait for bitcoind RPC to come up")
+    a = ap.parse_args()
+
+    if not a.no_wait and not a.json:
+        def note():
+            sys.stdout.write("    waiting for bitcoind to finish starting (up to 2 min)...")
+            sys.stdout.flush()
+        C.wait_for_bitcoind(120, on_wait=note if sys.stdout.isatty() else None)
+        if sys.stdout.isatty():
+            sys.stdout.write("\r\033[K")
+
+    if a.json:
+        json.dump(C.collect(), sys.stdout, indent=1, ensure_ascii=False)
+        print()
+        return 0
+    if not a.watch:
+        print(render(C.collect()))
+        return 0
+    interval = max(1.0, a.watch)
+    try:
+        while True:
+            text = render(C.collect())
+            sys.stdout.write("\033[H\033[2J" + text + "\n" + D + "  refreshing every %gs — Ctrl-C to quit" % interval + N + "\n")
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

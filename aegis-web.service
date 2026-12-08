@@ -1,0 +1,20 @@
+[Unit]
+Description=aegis read-only status web dashboard (tailnet only)
+After=network-online.target
+
+[Service]
+Type=simple
+# Binds to this machine's Tailscale IPv4 automatically. To pin it, uncomment:
+#Environment=AEGIS_WEB_HOST=100.x.y.z
+Environment=AEGIS_WEB_PORT=8787
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/bin/aegis-web
+# If Tailscale isn't up yet at login, the script exits and systemd retries.
+Restart=always
+RestartSec=20
+NoNewPrivileges=yes
+UMask=0077
+Nice=10
+
+[Install]
+WantedBy=default.target
